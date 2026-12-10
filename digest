@@ -1,66 +1,34 @@
 // ===== Settings: change these if you like =====
-const TOPICS = ['"data science"'];   // e.g. ['"data science"', '"machine learning"']
+const TOPICS = ['"data science"'];
 const TIMEZONE = 'Europe/Berlin';
-const SEND_HOUR = 7;                 // email arrives around this hour
-const TOP_N = 10;                    // how many news to show per topic
-
-// Ranking: matching words add or subtract points. Edit to your taste.
-const KEYWORD_POINTS = {
-  'research': 3, 'breakthrough': 3, 'release': 3, 'launch': 3, 'open source': 3,
-  'ai': 2, 'machine learning': 2, 'python': 2, 'study': 2, 'report': 2,
-  'job': 2, 'internship': 2, 'germany': 3,
-  'alumna': -4, 'alumni': -4, 'faces of': -4, 'inside our program': -4,
-  'adds data science major': -3, 'donates': -2
-};
-const SOURCE_POINTS = {
-  'towards data science': 3, 'hpcwire': 2, 'mit news': 3, 'nature': 3, 'kdnuggets': 2
-};
+const SEND_HOUR = 7;
+const LANGUAGE = 'Bangla in Bangla script, keeping technical terms and names in English';
+const MODEL = 'gemini-flash-latest';
+// API key goes in Project Settings > Script properties, name: GEMINI_API_KEY
 // ==============================================
 
 function sendDailyNews() {
   const yesterday = Utilities.formatDate(
     new Date(Date.now() - 24 * 60 * 60 * 1000), TIMEZONE, 'yyyy-MM-dd');
-  const seen = {};
   let html = '';
   let total = 0;
 
   TOPICS.forEach(function (topic) {
-    const url = 'https://news.google.com/rss/search?q=' +
-      encodeURIComponent(topic + ' when:3d') + '&hl=en-US&gl=US&ceid=US:en';
-    const xml = UrlFetchApp.fetch(url).getContentText();
-    const items = XmlService.parse(xml).getRootElement()
-      .getChild('channel').getChildren('item');
-    const found = [];
-
-    items.forEach(function (item, position) {
-      const published = new Date(item.getChildText('pubDate'));
-      if (Utilities.formatDate(published, TIMEZONE, 'yyyy-MM-dd') !== yesterday) return;
-
-      const title = item.getChildText('title');
-      // same headline from different sites counts once
-      const key = title.replace(/ - [^-]+$/, '').toLowerCase().trim();
-      if (seen[key]) return;
-      seen[key] = true;
-
-      found.push({
-        title: title,
-        link: item.getChildText('link'),
-        // Google's own order gives up to 3 extra points
-        score: scoreTitle(title) + 3 * (1 - position / items.length)
-      });
-    });
-
-    found.sort(function (x, y) { return y.score - x.score; });
-
-    let list = '';
-    found.slice(0, TOP_N).forEach(function (n) {
-      list += '<li style="margin-bottom:8px"><a href="' +
-        escapeHtml(n.link) + '">' + escapeHtml(n.title) + '</a></li>';
-      total++;
-    });
-
-    html += '<h3>' + escapeHtml(topic.replace(/"/g, '')) + '</h3>' +
-      (list ? '<ol>' + list + '</ol>' : '<p>No news found for yesterday.</p>');
+    const news = getNews(topic, yesterday);
+    total += news.length;
+    html += '<h2>' + escapeHtml(topic.replace(/"/g, '')) + '</h2>';
+    if (!news.length) {
+      html += '<p>No news found for yesterday.</p>';
+      return;
+    }
+    try {
+      html += summarize(news);
+    } catch (e) {
+      // if the AI fails, you still get the plain list
+      html += '<p><i>Summary failed: ' + escapeHtml(e.message) + '</i></p><ol>' +
+        news.map(function (n) { return '<li>' + linkTo(n, n.title) + '</li>'; }).join('') +
+        '</ol>';
+    }
   });
 
   MailApp.sendEmail({
@@ -70,16 +38,64 @@ function sendDailyNews() {
   });
 }
 
-function scoreTitle(title) {
-  const cut = title.lastIndexOf(' - ');
-  const headline = (cut > 0 ? title.slice(0, cut) : title).toLowerCase();
-  const source = (cut > 0 ? title.slice(cut + 3) : '').toLowerCase().trim();
-  let score = 0;
-  Object.keys(KEYWORD_POINTS).forEach(function (word) {
-    // whole words only, so "ai" does not match "training"
-    if (new RegExp('\\b' + word + 's?\\b').test(headline)) score += KEYWORD_POINTS[word];
-  });
-  return score + (SOURCE_POINTS[source] || 0);
+function getNews(topic, day) {
+  const url = 'https://news.google.com/rss/search?q=' +
+    encodeURIComponent(topic + ' when:3d') + '&hl=en-US&gl=US&ceid=US:en';
+  const xml = UrlFetchApp.fetch(url).getContentText();
+  const seen = {};
+  const news = [];
+  XmlService.parse(xml).getRootElement().getChild('channel').getChildren('item')
+    .forEach(function (item) {
+      const published = new Date(item.getChildText('pubDate'));
+      if (Utilities.formatDate(published, TIMEZONE, 'yyyy-MM-dd') !== day) return;
+      const title = item.getChildText('title');
+      const key = title.replace(/ - [^-]+$/, '').toLowerCase().trim();
+      if (seen[key]) return;
+      seen[key] = true;
+      news.push({ title: title, link: item.getChildText('link') });
+    });
+  return news;
+}
+
+function summarize(news) {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) throw new Error('GEMINI_API_KEY is not set');
+
+  const prompt = 'Below are numbered news headlines from yesterday. Group them into ' +
+    '3 to 6 themes. For each theme write a short summary (2-3 sentences) in ' + LANGUAGE +
+    '. Use only what the headlines say; do not invent details. ' +
+    'Reply as a JSON array: [{"theme": "...", "summary": "...", "ids": [1, 2]}]\n\n' +
+    news.map(function (n, i) { return (i + 1) + '. ' + n.title; }).join('\n');
+
+  const response = UrlFetchApp.fetch(
+    'https://generativelanguage.googleapis.com/v1beta/models/' + MODEL + ':generateContent', {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'x-goog-api-key': apiKey },
+      payload: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json' }
+      }),
+      muteHttpExceptions: true
+    });
+  if (response.getResponseCode() !== 200) {
+    throw new Error('Gemini error ' + response.getResponseCode() + ': ' +
+      response.getContentText().slice(0, 300));
+  }
+
+  const text = JSON.parse(response.getContentText()).candidates[0].content.parts
+    .map(function (p) { return p.text || ''; }).join('');
+
+  return JSON.parse(text).map(function (t) {
+    const links = t.ids.filter(function (id) { return news[id - 1]; })
+      .map(function (id) { return '<li>' + linkTo(news[id - 1], news[id - 1].title) + '</li>'; });
+    return '<h3>' + escapeHtml(t.theme) + '</h3><p>' + escapeHtml(t.summary) + '</p>' +
+      '<ul style="font-size:12px">' + links.join('') + '</ul>';
+  }).join('');
+}
+
+function linkTo(n, label) {
+  return '<a href="' + escapeHtml(n.link) + '">' + escapeHtml(label) + '</a>';
 }
 
 // Run this ONCE to schedule the daily email
