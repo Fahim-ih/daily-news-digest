@@ -1,0 +1,60 @@
+// ===== Settings: change these if you like =====
+const TOPICS = ['"data science"'];   // e.g. ['"data science"', '"machine learning"']
+const TIMEZONE = 'Europe/Berlin';
+const SEND_HOUR = 7;                 // email arrives around this hour
+// ==============================================
+
+function sendDailyNews() {
+  const yesterday = Utilities.formatDate(
+    new Date(Date.now() - 24 * 60 * 60 * 1000), TIMEZONE, 'yyyy-MM-dd');
+  const seen = {};
+  let html = '';
+  let total = 0;
+
+  TOPICS.forEach(function (topic) {
+    const url = 'https://news.google.com/rss/search?q=' +
+      encodeURIComponent(topic + ' when:3d') + '&hl=en-US&gl=US&ceid=US:en';
+    const xml = UrlFetchApp.fetch(url).getContentText();
+    const items = XmlService.parse(xml).getRootElement()
+      .getChild('channel').getChildren('item');
+    let list = '';
+
+    items.forEach(function (item) {
+      const published = new Date(item.getChildText('pubDate'));
+      if (Utilities.formatDate(published, TIMEZONE, 'yyyy-MM-dd') !== yesterday) return;
+
+      const title = item.getChildText('title');
+      // same headline from different sites counts once
+      const key = title.replace(/ - [^-]+$/, '').toLowerCase().trim();
+      if (seen[key]) return;
+      seen[key] = true;
+
+      list += '<li style="margin-bottom:8px"><a href="' +
+        escapeHtml(item.getChildText('link')) + '">' + escapeHtml(title) + '</a></li>';
+      total++;
+    });
+
+    html += '<h3>' + escapeHtml(topic.replace(/"/g, '')) + '</h3>' +
+      (list ? '<ol>' + list + '</ol>' : '<p>No news found for yesterday.</p>');
+  });
+
+  MailApp.sendEmail({
+    to: Session.getEffectiveUser().getEmail(),
+    subject: 'Daily News: ' + yesterday + ' (' + total + ' items)',
+    htmlBody: html
+  });
+}
+
+// Run this ONCE to schedule the daily email
+function createDailyTrigger() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'sendDailyNews') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('sendDailyNews').timeBased()
+    .everyDays(1).atHour(SEND_HOUR).inTimezone(TIMEZONE).create();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
